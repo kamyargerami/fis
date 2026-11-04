@@ -113,8 +113,13 @@ def serial(letter):
 
 
 def usable(l):
-    t = l.get("Title", "")
-    return (l.get("HasHtml") or l.get("HasExcel")) and "تلفیقی" not in t and "اصلاحیه" not in t
+    """Consolidated («تلفیقی») letters are usable too: they also hold the company's separate statements,
+    and some companies (e.g. شنفت) publish their annual and audited 6-month reports only that way."""
+    return (l.get("HasHtml") or l.get("HasExcel")) and "اصلاحیه" not in l.get("Title", "")
+
+
+def consolidated(letter):
+    return "تلفیقی" in letter.get("Title", "")
 
 
 def add_months(date, n):
@@ -140,7 +145,10 @@ def _sheet_url(ser, sid):
 
 
 def load_statement(letter):
-    """Parsed ن-۱۰ letter: {'p','end','yend','format','is','bs','eq'} (is/bs = period rows, eq = grid)."""
+    """Parsed ن-۱۰ letter: {'p','end','yend','format','is','bs','eq'} (is/bs = period rows, eq = grid).
+
+    Cache-only runs (recompute.py) raise for a letter that is not cached instead of returning None:
+    a silently missing annual report would save a result without its prior-year data."""
     ser = serial(letter)
     p, end = parse_title(letter["Title"])
     if all(cached(_sheet_url(ser, s)) for s in (IS_SHEET, BS_SHEET, EQ_SHEET)):
@@ -148,14 +156,18 @@ def load_statement(letter):
         if st:
             return st
     try:
-        st = _excel_statement(ser, p, end) if p else None
+        st = _excel_statement(ser, p, end, consolidated(letter)) if p else None
     except Exception:  # noqa: BLE001  (network error on excel.codal.ir)
+        if os.environ.get("FIS_CACHE_ONLY") == "1":
+            raise
         st = None
     if st:
         return st
     try:  # Excel export can be empty for some letters: fall back to live codal.ir pages
         return _html_statement(ser, p, attempts=2)
     except Exception:  # noqa: BLE001
+        if os.environ.get("FIS_CACHE_ONLY") == "1":
+            raise
         return None
 
 
@@ -174,26 +186,29 @@ def _html_statement(ser, p, attempts=4):
             "eq": _dense(grid), "source": "html"}
 
 
-def _excel_statement(ser, p, end):
+def _excel_statement(ser, p, end, consolidated=False):
+    """consolidated: the export lists the consolidated statements first, then the company's own;
+    take the second match of each statement."""
     tables = excel_tables(ser)
-    is_rows = bs_rows = None
-    eq = None
+    found = {"is": [], "bs": [], "eq": []}
     for t in tables:
         if not t or len(t) < 3:
             continue
         rows = excel_period_rows(t)
         labs = labels_of(rows)
-        if is_rows is None and norm("سود (زیان) خالص") in labs and (
+        if norm("سود (زیان) خالص") in labs and (
                 norm("سود (زیان) عملیاتی") in labs or norm("درآمدهای عملیاتی") in labs
                 or norm("درآمد عملیاتی") in labs or norm("جمع درآمدهای عملیاتی") in labs):
-            is_rows = rows
-        elif bs_rows is None and norm("جمع دارایی‌ها") in labs:
-            bs_rows = rows
+            found["is"].append(rows)
+        elif norm("جمع دارایی‌ها") in labs:
+            found["bs"].append(rows)
         else:
             hdr = [norm(x) for x in expand(t[0])]
-            if eq is None and (norm("سود (زيان) انباشته") in hdr or norm("سود انباشته") in hdr) \
+            if (norm("سود (زيان) انباشته") in hdr or norm("سود انباشته") in hdr) \
                     and any(norm(expand(r)[0]).startswith(norm("مانده")) for r in t[1:] if r):
-                eq = [expand(r) for r in t]
+                found["eq"].append([expand(r) for r in t])
+    k = 1 if consolidated else 0
+    is_rows, bs_rows, eq = (v[k] if len(v) > k else None for v in found.values())
     if is_rows is None:
         return None
     labs = labels_of(is_rows)
@@ -234,7 +249,7 @@ def fis_profit(inc, p):
 
 NONOP_RULE = 2  # version of nonop_income()
 MONTHLY_MAX_RATIO = 10  # reject a monthly report whose annualized sales exceed this × statement sales
-METHOD = 5  # version of collect()'s output; recompute.py re-derives older results from the HTTP cache
+METHOD = 6  # version of collect()'s output; recompute.py re-derives older results from the HTTP cache
 CAPITAL_INCREASE_CODES = ("ن-۵۷", "ن-۷۳")  # extraordinary general meeting / board decisions on a capital increase
 
 
@@ -517,6 +532,8 @@ def collect(symbol, as_of=None):
     if not letters:
         out["error"] = "صورت مالی ن-۱۰ در کدال ندارد (احتمالاً صندوق)"
         return out
+    # a period's separate-only letter wins over its consolidated one (stable sort keeps newest first)
+    letters.sort(key=consolidated)
     by_period = {}
     for l in letters:  # newest first
         per, e = parse_title(l["Title"])
