@@ -18,7 +18,7 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
-from . import claude_review, codal_watch, config, telegram
+from . import bootstrap, claude_review, codal_watch, config, telegram
 from .codal_watch import g2j, norm
 
 log = logging.getLogger("pipeline")
@@ -373,7 +373,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)   # request lines would include URLs
-    config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    bootstrap.initialize()
     with open(config.LOCK_FILE, "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

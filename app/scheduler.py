@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from croniter import croniter
 
-from . import config
+from . import bootstrap, config
 
 log = logging.getLogger("scheduler")
 RESUMABLE = 75  # pipeline exit code: stopped early, progress saved
@@ -38,6 +38,7 @@ def run_pipeline():
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    bootstrap.initialize()
     tz = ZoneInfo(config.TZ_NAME)
     if not croniter.is_valid(config.CRON_SCHEDULE):
         raise SystemExit(f"invalid CRON_SCHEDULE: {config.CRON_SCHEDULE!r}")
@@ -45,7 +46,8 @@ def main():
         log.info("schedule: %r (%s)", config.CRON_SCHEDULE, config.TZ_NAME)
     else:
         log.info("scheduler disabled (SCHEDULER_ENABLED=false); runs only on start or by hand")
-    rc = run_pipeline() if config.RUN_ON_START else 0
+    first_run = config.SCHEDULER_ENABLED and not config.STATE_FILE.exists()
+    rc = run_pipeline() if config.RUN_ON_START or first_run else 0
     while True:
         now = datetime.datetime.now(tz)
         nxt = None

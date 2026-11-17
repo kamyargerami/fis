@@ -242,6 +242,8 @@ def fis_line(x, rank):
 
 def fis_sheet(ws, items, ranked):
     header(ws, cols, WIDTHS)
+    if not items:
+        return
     for i, x in enumerate(items, 1):
         ws.append(fis_line(x, i if ranked else "—"))
     n = len(items) + 1

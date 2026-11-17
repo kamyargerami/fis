@@ -4,3 +4,7 @@ data/
 .git
 **/__pycache__
 README.md
+.idea/
+.agents/
+.codex/
+.aws/

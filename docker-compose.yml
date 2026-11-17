@@ -1,9 +1,30 @@
 services:
+  data-init:
+    image: fis-codal-bot:latest
+    user: "0:0"
+    command:
+      - python
+      - -c
+      - "import os; os.chown('/data', int(os.environ['APP_UID']), int(os.environ['APP_GID']))"
+    environment:
+      APP_UID: ${APP_UID:-1000}
+      APP_GID: ${APP_GID:-1000}
+    volumes:
+      - ./data:/data
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt:
+      - no-new-privileges:true
+    network_mode: none
   fis-bot:
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
     build:
       context: .
-      # "host" lets pip use a BUILD_PROXY that listens on the host's 127.0.0.1
-      network: ${NETWORK_MODE:-bridge}
+      # Build networking is independent of the runtime proxy configuration.
+      network: ${BUILD_NETWORK_MODE:-default}
       args:
         HTTP_PROXY: ${BUILD_PROXY:-}
         HTTPS_PROXY: ${BUILD_PROXY:-}
