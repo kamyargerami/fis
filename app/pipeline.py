@@ -152,14 +152,15 @@ def pending_symbols():
 
 
 def refresh_prices(stale=()):
-    """Today's closing prices for every collected symbol (one market-watch request).
+    """Refresh closing prices and share counts from the same market-watch response.
 
     Also marks unchanged investees as collected today, so holdings.py reuses them instead of
     re-collecting a few hundred companies from Codal. Stale investees get an old mtime so
     holdings.py re-collects them.
     """
+    from collect import update_capital_increase
     from fetch import market_watch
-    log.info("refreshing prices from TSETMC")
+    log.info("refreshing prices and share counts from TSETMC")
     mw = market_watch()
     n = 0
     for sub in ("results", "investees"):
@@ -171,6 +172,12 @@ def refresh_prices(stale=()):
             m = mw.get(norm(r.get("symbol")))
             if m and m.get("price") and not r.get("error"):
                 r["price"] = m["price"]
+                shares = m.get("shares")
+                if isinstance(shares, (int, float)) and shares > 0 and shares != r.get("shares"):
+                    r["shares"] = shares
+                    update_capital_increase(r, r["symbol"])
+                elif r.get("capital_increase_pending"):
+                    update_capital_increase(r, r["symbol"])
                 n += 1
             write_json(f, r)
             if f in stale:

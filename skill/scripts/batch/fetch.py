@@ -118,14 +118,15 @@ FA_DIG = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "012345678901
 
 # ---------------------------------------------------------------- TSETMC
 def market_watch():
-    """All instruments in one request: {symbol_norm: {insCode, symbol, name, price, eps}}."""
+    """All instruments in one request, including closing price and share count."""
     url = ("https://cdn.tsetmc.com/api/ClosingPrice/GetMarketWatch?market=0&industrialGroup="
            + "".join(f"&paperTypes%5B{i}%5D={i + 1}" for i in range(9))
            + "&showTraded=false&withBestLimits=false")
     out = {}
     for x in json.loads(get(url))["marketwatch"]:
         out[norm(x["lva"])] = {"insCode": x["insCode"], "symbol": x["lva"], "name": x["lvc"],
-                               "price": x.get("pcl") or x.get("py"), "eps": x.get("eps")}
+                               "price": x.get("pcl") or x.get("py"), "shares": x.get("ztd"),
+                               "eps": x.get("eps")}
     return out
 
 
@@ -236,16 +237,21 @@ def serial_of(url):
     return urllib.parse.quote(raw, safe="")
 
 
-def excel_tables(letter_serial):
+def excel_tables(letter_serial, captions=False):
     """All sheets of a Codal letter via the Excel export service (excel.codal.ir).
 
     Works even when codal.ir shows its bot-check page, and returns every sheet in one request
     (e.g. a holding's listed-portfolio detail, which the HTML page only shows after a postback).
     Returns a list of tables; each table is a list of rows; each row a list of (text, colspan).
+    captions=True: a list of (caption, table) instead; caption = the text between the previous
+    table and this one (e.g. «سایر درآمدها و هزینه‌های غیرعملیاتی - درآمد سرمایه‌گذاری‌ها»).
     """
     h = get(f"https://excel.codal.ir/service/Excel/GetAll/{letter_serial}/0")
-    out = []
-    for t in re.findall(r"<table.*?</table>", h, re.S):
+    out, prev_end = [], 0
+    for tm in re.finditer(r"<table.*?</table>", h, re.S):
+        t = tm.group(0)
+        caption = " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", h[prev_end:tm.start()])).split())
+        prev_end = tm.end()
         rows = []
         for r in re.findall(r"<tr.*?</tr>", t, re.S):
             cells = []
@@ -254,7 +260,7 @@ def excel_tables(letter_serial):
                 m = re.search(r'colspan="?(\d+)', attrs)
                 cells.append((txt, int(m.group(1)) if m else 1))
             rows.append(cells)
-        out.append(rows)
+        out.append((caption, rows) if captions else rows)
     return out
 
 

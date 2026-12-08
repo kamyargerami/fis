@@ -249,7 +249,7 @@ def fis_profit(inc, p):
 
 NONOP_RULE = 2  # version of nonop_income()
 MONTHLY_MAX_RATIO = 10  # reject a monthly report whose annualized sales exceed this × statement sales
-METHOD = 6  # version of collect()'s output; recompute.py re-derives older results from the HTTP cache
+METHOD = 7  # version of collect()'s output; recompute.py re-derives older results from the HTTP cache
 CAPITAL_INCREASE_CODES = ("ن-۵۷", "ن-۷۳")  # extraordinary general meeting / board decisions on a capital increase
 
 
@@ -291,6 +291,41 @@ def capital_increase(symbol, capital_report, shares_now, since, as_of=None):
     return None
 
 
+def update_capital_increase(out, symbol, as_of=None):
+    """Recheck capital-increase adjustments after collecting or refreshing share counts."""
+    for k in ("capital_change_after_report", "capital_increase", "cash_increase", "capital_increase_pending"):
+        out.pop(k, None)
+    notes = out.setdefault("notes", [])
+    notes[:] = [n for n in notes if not n.startswith(("افزایش سرمایه ", "اطلاعیه افزایش سرمایه خوانده نشد:"))]
+
+    capital, shares = out.get("capital"), out.get("shares")
+    if not capital or not shares:
+        return
+    chg = shares / (capital * 1e6 / 1000) - 1  # par value 1000 rials
+    if abs(chg) <= 0.02:
+        return
+    out["capital_change_after_report"] = chg
+    inc = None
+    if chg > 0 and out.get("period_end"):
+        try:
+            inc = capital_increase(symbol, capital, shares, add_months(out["period_end"], -12), as_of)
+        except Exception as e:  # noqa: BLE001
+            out["capital_increase_pending"] = True
+            notes.append(f"اطلاعیه افزایش سرمایه خوانده نشد: {e}"[:200])
+    if not inc:
+        notes.append(f"افزایش سرمایه بعد از گزارش: تعداد سهام فعلی {chg * 100:+.0f}٪ نسبت به سرمایه گزارش؛ "
+                     "محل آن پیدا نشد (اگر آورده نقدی بوده، سود/دارایی متناظر هنوز در گزارش نیست)")
+        return
+
+    out["capital_increase"] = inc
+    out["cash_increase"] = inc["cash"]
+    src = "، ".join(f"{lab} {v / 1e4:,.0f}" for lab, v in (
+        ("آورده نقدی", inc["cash"]), ("سود انباشته", inc["retained"]), ("اندوخته", inc["reserve"]),
+        ("تجدید ارزیابی", inc["revaluation"]), ("صرف سهام", inc["premium"])) if v)
+    notes.append(f"افزایش سرمایه {chg * 100:+.0f}٪ بعد از گزارش (میلیارد تومان: {src})"
+                 + ("؛ آورده نقدی از ارزش بازار در P/E کم شد" if inc["cash"] else ""))
+
+
 def gains_of(inc, p):
     """Gains that are not assumed to repeat: other operating income + non-operating income (each only
     if positive; expenses are always kept). Livestock sales are excluded by nonop_income()."""
@@ -324,6 +359,37 @@ def nonop_income(inc, p):
     tax = abs(inc["tax_cur"].get(p) or 0) + abs(inc["tax_prev"].get(p) or 0)
     bio = (inc.get("bio") or {}).get(p) or 0
     return net + tax - op + abs(inc["fin"].get(p) or 0) - bio
+
+
+def deposit_interest(letter):
+    """{period_end: interest on bank deposits / deposits in funds} from the interpretive report's
+    non-operating tables («سایر درآمدها و هزینه‌های غیرعملیاتی - درآمد سرمایه‌گذاری‌ها / اقلام متفرقه»):
+    every row whose label has «سپرده». Forecast («برآورد») columns are skipped. {} when absent."""
+    out = {}
+    for caption, t in excel_tables(serial(letter), captions=True):
+        if norm("غیرعملیاتی") not in norm(caption[-150:]) or len(t) < 2:
+            continue
+        cols = {}
+        for i, h in enumerate(expand(t[0])):
+            m = DATE_RE.search(str(h).translate(FA_DIG))
+            if m and "برآورد" not in h:
+                cols[i] = m.group(1)
+        for row in t[1:]:
+            cells = expand(row)
+            if not cells or "سپرده" not in norm(cells[0]):
+                continue
+            for i, d in cols.items():
+                v = fa_num(cells[i]) if i < len(cells) else None
+                if v is not None:
+                    out[d] = out.get(d, 0.0) + v
+    return out
+
+
+def without_deposit(g, dep):
+    """gains_of() tuple with deposit interest taken out of the non-operating part (it is kept in profit)."""
+    other, no = g[1], g[2]
+    no = no - dep if no is not None else None
+    return max(other or 0, 0) + max(no or 0, 0), other, no
 
 
 def equity_dividends(grid):
@@ -568,11 +634,13 @@ def collect(symbol, as_of=None):
     # the last annual report: the two previous fiscal years (recurring gains, dividends of two AGMs);
     # some formats (banks) also leave the prior-FY column of the interim report empty
     ast = ainc = None
+    annual_letters = [latest]  # letters whose interpretive report gives deposit interest by year
     if p == 12:
         ast, ainc = st, inc
     elif prev_fy:
         for (pp, ee), l in by_period.items():
             if pp == 12 and ee[:7] == prev_fy[:7]:
+                annual_letters.append(l)
                 ast = load_statement(l)
                 ainc = income(ast["is"]) if ast else None
                 break
@@ -588,22 +656,42 @@ def collect(symbol, as_of=None):
                nonop=nonop_income(inc, end), nonop_rule=NONOP_RULE, method=METHOD)
     cur_g = gains_of(inc, end)
     out["gains"], out["other_inc"] = cur_g[0], cur_g[1]
-    fy_g = fy2_g = None
+    fy_g = fy2_g = fy_p = fy2_p = None
     if ainc and ast:
         fy_end = ast["end"]
         fy2_end = next((d for d in sorted({k for d in ainc.values() for k in d}, reverse=True) if d < fy_end), None)
         fy_g = gains_of(ainc, fy_end) if p != 12 else None
         fy2_g = gains_of(ainc, fy2_end) if fy2_end else None
+        fy_p, fy2_p = fy_end, fy2_end
         if p == 12:  # the latest report is itself annual: compare with the two years before
-            fy_g, fy2_g = fy2_g, None
+            fy_g, fy2_g, fy_p, fy2_p = fy2_g, None, fy2_end, None
             for (pp, ee), l in by_period.items():
                 if pp == 12 and fy2_end and ee[:7] == fy2_end[:7] and ee != end:
+                    annual_letters.append(l)
                     a2 = load_statement(l)
                     if a2:
                         i2 = income(a2["is"])
                         d2 = next((d for d in sorted({k for d in i2.values() for k in d}, reverse=True) if d < a2["end"]), None)
-                        fy2_g = gains_of(i2, d2) if d2 else None
+                        fy2_g, fy2_p = (gains_of(i2, d2), d2) if d2 else (None, None)
                     break
+    # deposit interest that recurs (current period and both previous fiscal years) stays in profit
+    dep = {}
+    for l in annual_letters:
+        try:
+            for d, v in deposit_interest(l).items():
+                dep.setdefault(d, v)
+        except Exception as e:  # noqa: BLE001
+            if os.environ.get("FIS_CACHE_ONLY") == "1":
+                raise
+            out["notes"].append(f"جدول سود سپرده خوانده نشد: {e}")
+    out["deposit_interest"] = dep.get(end)
+    out["deposit_kept"] = bool(fy_p and fy2_p and all((dep.get(d) or 0) > 0 for d in (end, fy_p, fy2_p)))
+    if out["deposit_kept"]:
+        cur_g, fy_g, fy2_g = (without_deposit(cur_g, dep[end]), without_deposit(fy_g, dep[fy_p]),
+                              without_deposit(fy2_g, dep[fy2_p]))
+        out["gains"] = cur_g[0]
+        if dep[end] >= 1e4:  # 1 billion toman
+            out["notes"].append(f"سود سپرده تکرارشونده ({dep[end] / 1e4:,.0f} میلیارد تومان در دوره) در سود نگه داشته شد")
     out["recurring_gains"] = recurring_gains(cur_g, p, fy_g, fy2_g) if fy_g else 0.0
     if rev is None or inc["op"].get(end) is None:
         out["notes"].append("ساختار صورت سود و زیان غیراستاندارد (بانک/بیمه/…) — درآمد یا سود عملیاتی پیدا نشد")
@@ -664,27 +752,7 @@ def collect(symbol, as_of=None):
     out["lt_investments"] = find(bs, "سرمایه‌گذاری‌های بلندمدت").get(end)
     out["st_investments"] = find(bs, "سرمایه‌گذاری‌های کوتاه‌مدت").get(end)
     out["capital"] = find(bs, "سرمایه").get(end)
-    if out["capital"] and out.get("shares"):
-        chg = out["shares"] / (out["capital"] * 1e6 / 1000) - 1  # par value 1000 rials
-        if abs(chg) > 0.02:
-            out["capital_change_after_report"] = chg
-            inc = None
-            if chg > 0:
-                try:
-                    inc = capital_increase(variant, out["capital"], out["shares"], add_months(end, -12), as_of)
-                except Exception as e:  # noqa: BLE001
-                    out["notes"].append(f"اطلاعیه افزایش سرمایه خوانده نشد: {e}"[:200])
-            if inc:
-                out["capital_increase"] = inc
-                out["cash_increase"] = inc["cash"]
-                src = "، ".join(f"{lab} {v / 1e4:,.0f}" for lab, v in (
-                    ("آورده نقدی", inc["cash"]), ("سود انباشته", inc["retained"]), ("اندوخته", inc["reserve"]),
-                    ("تجدید ارزیابی", inc["revaluation"]), ("صرف سهام", inc["premium"])) if v)
-                out["notes"].append(f"افزایش سرمایه {chg * 100:+.0f}٪ بعد از گزارش (میلیارد تومان: {src})"
-                                    + ("؛ آورده نقدی از ارزش بازار در P/E کم شد" if inc["cash"] else ""))
-            else:
-                out["notes"].append(f"افزایش سرمایه بعد از گزارش: تعداد سهام فعلی {chg * 100:+.0f}٪ نسبت به سرمایه گزارش؛ "
-                                    "محل آن پیدا نشد (اگر آورده نقدی بوده، سود/دارایی متناظر هنوز در گزارش نیست)")
+    update_capital_increase(out, variant, as_of)
     inv = find(bs, "موجودی مواد و کالا")
     other = [d for d in ta if d != end]
     prior_bs = max(other) if other else None
