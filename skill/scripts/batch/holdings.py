@@ -18,8 +18,8 @@ Method (professor's rule + accounting standard for dividend recognition):
   * ownership ≥ 20%: share of the investee's net income for the fiscal year that ENDS inside the
     holding's fiscal year (actual if published, otherwise forecast).
   minus the holding's own costs (last full year: revenue − net income).
-- Forward dividend = forward earnings × the holding's last payout ratio; the reported (last AGM)
-  dividend is shown too.
+- Forward dividend = (cash dividends recognised in the holding's fiscal year − its own costs)
+  × the holding's last payout ratio. The reported (last AGM) dividend is shown too.
 """
 import datetime
 import json
@@ -33,8 +33,8 @@ import urllib.error
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fetch  # noqa: E402
-from collect import add_months, collect, expand, forward_net  # noqa: E402
-from fetch import excel_tables, fa_num, market_watch, match_instrument, name_key, norm  # noqa: E402
+from collect import DATE_RE, add_months, collect, expand, forward_net  # noqa: E402
+from fetch import FA_DIG, excel_tables, fa_num, market_watch, match_instrument, name_key, norm  # noqa: E402
 
 AGM_LAG_MONTHS = 4  # Iranian law: AGM within 4 months of fiscal year end
 
@@ -129,10 +129,13 @@ def parse_portfolio(serial):
         elif norm("تاریخ برگزاری مجمع") in h2 or norm("تاریخ برگزاری مجمع") in h1:
             for r in t[2:]:
                 c = [x for x, _ in r]
-                if len(c) >= 9 and fa_num(c[3]) and "/" in c[2]:
-                    divs[name_key(c[0])] = {"fy_end": c[1].translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")),
-                                            "agm": c[2].translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")),
-                                            "eps": fa_num(c[7]), "dps": fa_num(c[8])}
+                if len(c) < 9:
+                    continue
+                fy_end, agm = (DATE_RE.fullmatch(value.translate(FA_DIG)) for value in c[1:3])
+                if fy_end and agm:
+                    divs.setdefault(name_key(c[0]), {})[fy_end[0][:7]] = {
+                        "agm": agm[0], "shares_held": fa_num(c[3]), "dps": fa_num(c[8]),
+                    }
     return holdings, divs
 
 
@@ -206,6 +209,44 @@ def payout(r):
     return max(0.0, min(d / fy, 1.2))
 
 
+def reported_cash_dividends(position, dividends, start, end):
+    """Use the ownership at the AGM when the holding's portfolio report provides it."""
+    cash = {}
+    for period, dividend in dividends.items():
+        agm, dps = dividend["agm"], dividend["dps"]
+        if dps is not None and agm <= TODAY and start < agm <= end:
+            shares = dividend["shares_held"]
+            if shares is None:
+                shares = position["shares_held"]
+            cash[period] = shares * dps / 1e6
+    return cash
+
+
+def investee_cash_dividends(position, dividends, r, earnings, ratio, start, end):
+    """Dividend recognition follows the AGM, even for FYs that ended before the holding's year."""
+    last, forecast, last_end, current_end = earnings
+    periods = {last_end[:7]: (last_end, last), current_end[:7]: (current_end, forecast)}
+    prior_end = r.get("prev_fy_end")
+    prior_period = prior_end[:7] if prior_end else None
+    if prior_end and (prior_period not in periods or r.get("fy_net") is not None):
+        periods[prior_period] = (prior_end, r.get("fy_net"))
+
+    cash = reported_cash_dividends(position, dividends, start, end)
+    declared = r.get("last_dividend") if r.get("agm_held_this_period") else None
+    investee_shares = r.get("shares")
+    for period, (fy_end, net) in periods.items():
+        if period in cash:
+            continue
+        agm = dividends.get(period, {}).get("agm") or add_months(fy_end, AGM_LAG_MONTHS)
+        if not start < agm <= end:
+            continue
+        if period == prior_period and declared is not None and investee_shares:
+            cash[period] = position["shares_held"] * declared / investee_shares
+        elif net is not None and ratio is not None:
+            cash[period] = position["own"] * net * ratio
+    return sum(cash.values())
+
+
 # ---------------------------------------------------------------- one holding
 def evaluate_holding(h, workdir, mw):
     notes = []
@@ -243,30 +284,17 @@ def evaluate_holding(h, workdir, mw):
             no_cost += 1
 
         # look-through income
-        dv = divs.get(name_key(p["name"]))
+        dividends = divs.get(name_key(p["name"]), {})
         r = investee(item["symbol"], workdir) if item["symbol"] else {"error": "بدون نماد"}
         inc = None
         if not r.get("error") and r.get("year_end"):
-            last, fwd, e_last, e_cur = investee_net(r)
+            earnings = investee_net(r)
+            last, fwd, e_last, e_cur = earnings
             po = payout(r)
             if po is not None:
                 payouts.append(po)
             item.update(inv_fy_last=e_last, inv_fy_cur=e_cur, inv_net_last=last, inv_net_fwd=fwd, inv_payout=po)
-            # cash dividends arriving in the holding's fiscal year (any ownership): AGM-date basis
-            cash = 0.0
-            agm_last = dv["agm"] if dv and (dv.get("fy_end") or "")[:7] == e_last[:7] else add_months(e_last, AGM_LAG_MONTHS)
-            agm_cur = add_months(e_cur, AGM_LAG_MONTHS)
-            held_last = (r.get("agm_held_this_period") and (r.get("prev_fy_end") or "")[:7] == e_last[:7]) or \
-                (dv is not None and dv.get("agm", "") <= TODAY)
-            if in_window(agm_last, w_start, w_end):
-                if held_last and dv and dv.get("dps") is not None:
-                    cash += p["shares_held"] * dv["dps"] / 1e6
-                elif held_last and r.get("last_dividend") and r.get("shares"):
-                    cash += p["shares_held"] * (r["last_dividend"] * 1e6 / r["shares"]) / 1e6
-                elif last is not None and po is not None:
-                    cash += p["own"] * last * po
-            if in_window(agm_cur, w_start, w_end) and fwd is not None and po is not None:
-                cash += p["own"] * fwd * po
+            cash = investee_cash_dividends(p, dividends, r, earnings, po, w_start, w_end)
             # earnings recognised (accounting rule): <20% on AGM date (= cash), >=20% share of that year's net income
             if p["own"] >= 0.2:
                 inc = 0.0
@@ -277,13 +305,14 @@ def evaluate_holding(h, workdir, mw):
                 inc = cash
             item["cash_div_fwd"] = cash
             cash_income += cash
-        elif dv and dv.get("dps") is not None and in_window(dv.get("agm", ""), w_start, w_end):
-            inc = p["shares_held"] * dv["dps"] / 1e6
-            item["cash_div_fwd"] = inc
-            cash_income += inc
-            item["note"] = (item.get("note", "") + " / صورت مالی پیدا نشد؛ سود تقسیمی از جدول گزارش پورتفو").strip(" /")
         else:
-            unmatched_income.append(item)
+            cash = reported_cash_dividends(p, dividends, w_start, w_end)
+            if cash:
+                inc = item["cash_div_fwd"] = sum(cash.values())
+                cash_income += inc
+                item["note"] = (item.get("note", "") + " / صورت مالی پیدا نشد؛ سود تقسیمی از جدول گزارش پورتفو").strip(" /")
+            else:
+                unmatched_income.append(item)
         item["income_fwd"] = inc
         if inc is not None:
             income += inc
