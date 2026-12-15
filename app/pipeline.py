@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from . import portfolio_filter
 
 from openpyxl import load_workbook
 
@@ -304,9 +305,16 @@ def run(force=False, dry_run=False):
         if dry_run:
             return
         log.info("nothing to update")
+
+        # Update personal portfolio workbook
+        portfolio_filter.filter_portfolio()
+
         if config.SEND_WHEN_NO_CHANGE:
             log.info("sending 'no new report' message to Telegram")
-            telegram.send_text(f"FIS — {g2j(datetime.date.today())}: گزارش جدیدی در کدال منتشر نشده است.")
+            telegram.send_text(
+                f"FIS — {g2j(datetime.date.today())}: گزارش جدیدی در کدال منتشر نشده است."
+            )
+
         state["last_success"] = today
         save_state(state)
         return
@@ -352,6 +360,7 @@ def run(force=False, dry_run=False):
         log.info("[4/6] holdings skipped (RUN_HOLDINGS=false)")
     log.info("[5/6] building the ranking workbook")
     out, stats = build_excel()
+    portfolio_out = portfolio_filter.filter_portfolio()
     facts = build_facts(new, affected, before, read_ranking(out), stats)
     facts["added_from_reports"], facts["backfilled"] = state["pending_added"], state["pending_backfill"]
 
@@ -366,6 +375,11 @@ def run(force=False, dry_run=False):
     syms = "، ".join(dict.fromkeys(n["symbol"] for n in new))[:600] or "بدون گزارش جدید"
     log.info("telegram: sending %s", out.name)
     telegram.send_document(out, caption=f"📊 رتبه‌بندی FIS — {facts['date']}\nگزارش جدید: {syms}")
+    if portfolio_out:
+        telegram.send_document(
+            portfolio_out,
+            caption=f"📌 رتبه‌بندی FIS بر اساس پرتفولیوی شخصی — {facts['date']}"
+        )
     log.info("telegram: sending summary (%d chars)", len(summary))
     telegram.send_text(summary)
 
