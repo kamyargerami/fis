@@ -30,6 +30,16 @@ STOPPED = 75  # Codal throttled us or the network is down: run again later to co
 MAX_SERVER_ERROR_STOPS = 3
 STOPS_FILE = os.path.join(WORK, "run_all_stops.json")
 
+# Symbols that must never be sent to Codal/TSETMC collection.
+# normalize_symbol() handles Arabic/Persian character variants and spacing.
+SKIP_SYMBOLS = {"نیرو ترانسفو"}
+
+
+def normalize_symbol(value):
+    value = str(value or "").replace("ي", "ی").replace("ك", "ک")
+    value = value.replace("\u200c", "").replace("\u200f", "").replace("\u200e", "")
+    return "".join(value.split())
+
 
 def needs_collect(path):
     """No result yet, a file cut off mid-write, or an old result saved after a failed fetch."""
@@ -50,7 +60,14 @@ try:
     stops = json.load(open(STOPS_FILE, encoding="utf-8"))
 except (FileNotFoundError, ValueError):
     stops = {}
-todo = [s for s in SYMBOLS if needs_collect(os.path.join(OUT, f"{s}.json"))]
+skipped = [s for s in SYMBOLS if normalize_symbol(s) in
+           {normalize_symbol(x) for x in SKIP_SYMBOLS}]
+for s in skipped:
+    print(f"SKIPPED {s}: excluded by SKIP_SYMBOLS", flush=True)
+
+todo = [s for s in SYMBOLS
+        if normalize_symbol(s) not in {normalize_symbol(x) for x in SKIP_SYMBOLS}
+        and needs_collect(os.path.join(OUT, f"{s}.json"))]
 fetch.FRESH_SEARCH_SINCE = time.time()  # letter lists cached before this run may miss the new letter
 print(f"{len(todo)} of {len(SYMBOLS)} symbols to collect", flush=True)
 pos = {s: i for i, s in enumerate(SYMBOLS, 1)}
